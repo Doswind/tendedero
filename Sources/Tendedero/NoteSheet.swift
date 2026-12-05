@@ -525,6 +525,16 @@ private struct NoteTextEditor: NSViewRepresentable {
         text.allowsUndo = true
         text.textContainerInset = NSSize(width: 6, height: 4)
         text.textContainer?.lineFragmentPadding = 0
+        // The sizing scrollableTextView would do: without it the text
+        // view keeps a zero-width frame and draws nothing.
+        text.minSize = NSSize(width: 0, height: 0)
+        text.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude,
+                              height: CGFloat.greatestFiniteMagnitude)
+        text.isVerticallyResizable = true
+        text.isHorizontallyResizable = false
+        text.autoresizingMask = [.width]
+        text.textContainer?.widthTracksTextView = true
+        text.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
         text.onEscape = { [weak text, coordinator = context.coordinator] in
             guard let text else { return }
             coordinator.saveNow(text)
