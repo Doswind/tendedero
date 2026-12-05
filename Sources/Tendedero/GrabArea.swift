@@ -41,7 +41,11 @@ struct GrabArea: NSViewRepresentable {
         view.onPlainClick = { line.clearSelection() }
         view.onHangBack = { line.onHangBack?(id) }
         view.onClick = { line.copy(id) }
-        view.onDoubleClick = { line.open(id) }
+        // A double click on an enlarged note edits it in place; anywhere
+        // else it opens, as before.
+        view.onDoubleClick = {
+            if line.zoomedID == id, isText(item.url) { line.onEdit?(id) } else { line.open(id) }
+        }
         view.onDragStart = { line.draggingID = id }
         view.onDragEnd = {
             line.draggingID = nil
@@ -70,6 +74,9 @@ struct GrabArea: NSViewRepresentable {
             menu.addItem(ClosureMenuItem(L("Copy")) { line.copy(id) })
             menu.addItem(ClosureMenuItem(L("Copy Path")) { line.copyPath([id]) })
             menu.addItem(ClosureMenuItem(L("Open")) { line.openFile(id) })
+            if isText(item.url) {
+                menu.addItem(ClosureMenuItem(L("Edit")) { line.onEdit?(id) })
+            }
             if isText(item.url), Note.cached(item.url)?.link != nil {
                 menu.addItem(ClosureMenuItem(L("Open Link")) { line.openLink(id) })
             }

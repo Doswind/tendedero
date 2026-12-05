@@ -109,3 +109,10 @@
 
 /* Zoom on hover */
 "Zoom on hover" = "悬停时放大";
+
+/* Logo hover delay */
+"Logo hover delay" = "Logo 悬停延迟";
+"Instant" = "瞬间";
+
+/* Editing a note on the line */
+"Edit" = "编辑";

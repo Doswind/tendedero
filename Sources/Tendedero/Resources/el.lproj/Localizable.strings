@@ -109,3 +109,10 @@
 
 /* Zoom on hover */
 "Zoom on hover" = "Μεγέθυνση κατά την κατάδειξη";
+
+/* Logo hover delay */
+"Logo hover delay" = "Καθυστέρηση πάνω από το λογότυπο";
+"Instant" = "Αμέσως";
+
+/* Editing a note on the line */
+"Edit" = "Επεξεργασία";

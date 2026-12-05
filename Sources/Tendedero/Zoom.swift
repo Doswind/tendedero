@@ -1,14 +1,10 @@
 import AppKit
-import SwiftUI
 
-/// A closer look without clicking: resting the pointer on a photo opens a
-/// larger copy of it just below the line. Moving along the line, it follows
-/// the pointer from one card to the next at once; leaving the line closes
-/// it. It is drawn in its own window, because the line's strip is only as
-/// tall as the cards, and it never takes a click.
-///
-/// Ported from upstream PR #65 by Denis Mennesson, without the sticky notes
-/// it was built on.
+/// A closer look without clicking: resting the pointer on a card lets
+/// that same card down on a lengthened cord, below its neighbours, where
+/// it enlarges downwards without covering them. Moving away raises and
+/// restores it. The line's panel grows downwards while a card is enlarged,
+/// so the bigger card has room without covering the middle of the screen.
 @MainActor
 final class Zoom {
     /// Zoom on hover, from the menu bar. Off until chosen.
@@ -17,158 +13,119 @@ final class Zoom {
         set { UserDefaults.standard.set(newValue, forKey: "zoomOn") }
     }
 
-    /// How long the pointer rests on a card before it opens. Long enough
-    /// that sweeping across the line does not set it off.
-    private static let delay: TimeInterval = 0.35
-    /// Crossing the gap between two cards does not close it.
+    /// How long the pointer rests on a card before it starts expanding.
+    /// Barely a pause, so the card itself seems to answer the pointer;
+    /// the expansion animation does the rest.
+    private static let delay: TimeInterval = 0.12
+    /// Crossing the gap between two cards does not restore it at once.
     private static let grace: TimeInterval = 0.15
-    /// Room around the card for its shadow.
-    private static let margin: CGFloat = 40
-    /// Below the card, clear of the Copied label.
-    private static let gap: CGFloat = 34
-    private static let maxSize = CGSize(width: 560, height: 420)
-
-    private let window: NSPanel
-    private let host = NSHostingView(rootView: ZoomView(image: nil, size: .zero))
+    private static let maxSize = CGSize(width: 720, height: 560)
+    /// A note opens this wide at most: room for its words at reading size.
+    private static let noteWidth: CGFloat = 640
+    /// Room under the enlarged card for its shadow and the Copied label.
+    private static let shadowRoom: CGFloat = 36
 
     private var shownID: UUID?
     private var shownThumb: NSImage?
+    /// The last note height measured, so the file is not re-read and
+    /// re-measured on every tick while a note is enlarged.
+    private var noteFit: (url: URL, modified: Date?, width: CGFloat, height: CGFloat)?
     private var candidate: UUID?
     private var candidateSince = Date.distantPast
     private var lostSince: Date?
-    /// Changes each time it opens, so it grows in again then, and only then.
-    private var generation = 0
 
-    init() {
-        window = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
-                         backing: .buffered, defer: true)
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.hasShadow = false
-        window.ignoresMouseEvents = true
-        window.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
-        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
-        host.sizingOptions = []
-        window.contentView = host
-    }
-
-    /// Called many times a second with the card under the pointer, if any,
-    /// and its frame in screen coordinates.
-    func update(_ item: Pegged?, card: CGRect?, on screen: NSScreen?) {
+    /// Called many times a second with the card under the pointer, if any.
+    /// Returns how much taller the line's panel needs to be right now.
+    func update(_ item: Pegged?, on screen: NSScreen?, line: Line) -> CGFloat {
         let now = Date()
-        guard let item, let card, let screen else {
+        guard let item, let screen else {
             candidate = nil
-            guard shownID != nil else { return }
+            guard shownID != nil else { return 0 }
             let since = lostSince ?? now
             lostSince = since
-            if now.timeIntervalSince(since) >= Self.grace { hide() }
-            return
+            if now.timeIntervalSince(since) >= Self.grace { hide(line: line) }
+            return extraHeight(for: line)
         }
         lostSince = nil
         if let shown = shownID {
-            // Still the same card: follow it if the line scrolls.
-            if shown == item.id {
-                show(item, card: card, on: screen)
-                return
-            }
-            // Another card: close this one and wait again, as for the first.
-            hide()
+            // Still the same card: keep it enlarged, following thumbnail reloads.
+            if shown == item.id { return show(item, on: screen, line: line) }
+            // Another card: restore this one and wait again, as for the first.
+            hide(line: line)
         }
         if candidate != item.id {
             candidate = item.id
             candidateSince = now
         } else if now.timeIntervalSince(candidateSince) >= Self.delay {
-            show(item, card: card, on: screen)
+            return show(item, on: screen, line: line)
         }
+        return extraHeight(for: line)
     }
 
-    func hide() {
+    func hide(line: Line) {
         candidate = nil
         lostSince = nil
-        guard shownID != nil else { return }
         shownID = nil
         shownThumb = nil
-        window.orderOut(nil)
+        line.setZoomed(nil)
     }
 
-    private func show(_ item: Pegged, card: CGRect, on screen: NSScreen) {
+    /// Enlarge at once, for Edit: no waiting for the pointer to rest.
+    func showNow(_ item: Pegged, on screen: NSScreen, line: Line) -> CGFloat {
+        candidate = item.id
+        return show(item, on: screen, line: line)
+    }
+
+    private func show(_ item: Pegged, on screen: NSScreen, line: Line) -> CGFloat {
+        let normalPhoto = PeggedView.photoSize(for: item.thumb.size)
+        guard normalPhoto.width > 0, normalPhoto.height > 0 else { hide(line: line); return 0 }
         let visible = screen.visibleFrame
-        // The free space under the line, the same whichever card it is.
-        let top = screen.frame.maxY - Layout.panelHeight - Self.gap
-        let room = CGSize(width: min(Self.maxSize.width, visible.width - 32),
-                          height: min(Self.maxSize.height, top - visible.minY - 32))
-        guard room.width > 120, room.height > 120 else { return hide() }
+        // Let down far enough that the enlarged card's top clears the
+        // bottom of the tallest card still hanging on the line.
+        let drop = Layout.photoMaxHeight + 40
+        let room = CGSize(width: min(Self.maxSize.width, visible.width - 32) - Frame.inset * 2,
+                          height: min(Self.maxSize.height, visible.height - 80 - drop) - Frame.inset * 2)
+        guard room.width > normalPhoto.width, room.height > normalPhoto.height else { hide(line: line); return 0 }
 
-        // A photo in its glass frame, as on the line, never past its own size.
-        let photo = item.thumb.size
-        guard photo.width > 0, photo.height > 0 else { return hide() }
-        let inner = CGSize(width: room.width - Frame.inset * 2, height: room.height - Frame.inset * 2)
-        let scale = min(inner.width / photo.width, inner.height / photo.height)
-        let size = CGSize(width: photo.width * scale + Frame.inset * 2, height: photo.height * scale + Frame.inset * 2)
+        let size: CGSize
+        if isText(item.url) {
+            // A note takes the size its words need at reading size, and
+            // scrolls past the cap.
+            let width = min(Self.noteWidth, room.width)
+            let modified = Note.modificationDate(item.url)
+            let fitted: CGFloat
+            if let noteFit, noteFit.url == item.url, noteFit.modified == modified, noteFit.width == width {
+                fitted = noteFit.height
+            } else {
+                fitted = Note.editorHeight(item.url, width: width)
+                noteFit = (item.url, modified, width, fitted)
+            }
+            size = CGSize(width: width,
+                          height: min(max(fitted, normalPhoto.height * 1.6), room.height))
+        } else {
+            let scale = min(room.width / normalPhoto.width, room.height / normalPhoto.height)
+            guard scale > 1.25 else { hide(line: line); return 0 }
+            size = CGSize(width: normalPhoto.width * scale, height: normalPhoto.height * scale)
+        }
+        let scale = size.height / normalPhoto.height
 
-        // Always in the middle of the screen, so it does not move from card
-        // to card. Lower only on a screen so small it would cover the line.
-        let content = CGRect(x: visible.midX - size.width / 2,
-                             y: min(visible.midY - size.height / 2, top - size.height),
-                             width: size.width, height: size.height)
-        let frame = content.insetBy(dx: -Self.margin, dy: -Self.margin).integral
-
-        if item.id != shownID || item.thumb !== shownThumb {
-            if shownID == nil { generation += 1 }
-            // Drawn again at the larger size, so it stays sharp.
+        if item.id != shownID || item.thumb !== shownThumb || line.zoomSize != size || line.zoomDrop != drop {
+            // Drawn again at the larger size, so it stays sharp. A note is
+            // drawn live by PeggedView and does not need this copy.
             let pixels = Int(max(size.width, size.height) * screen.backingScaleFactor)
             let image = makeThumbnail(item.url, maxPixels: pixels) ?? item.thumb
-            host.rootView = ZoomView(image: image, size: size, generation: generation)
+            line.setZoomed(item.id, scale: scale, drop: drop, size: size, thumb: image)
             shownID = item.id
             shownThumb = item.thumb
         }
-        if window.frame != frame { window.setFrame(frame, display: true) }
-        if !window.isVisible { window.orderFrontRegardless() }
-    }
-}
-
-struct ZoomView: View {
-    let image: NSImage?
-    let size: CGSize
-    var generation = 0
-
-    var body: some View {
-        if let image {
-            Grown(generation: generation) {
-                Image(nsImage: image)
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: size.width - Frame.inset * 2, height: size.height - Frame.inset * 2)
-                    .clipShape(RoundedRectangle(cornerRadius: Frame.radius - Frame.inset, style: .continuous))
-                    .padding(Frame.inset)
-                    .glassFrame(cornerRadius: Frame.radius)
-                    .shadow(color: .black.opacity(0.28), radius: 18, y: 10)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
-}
-
-/// Grows in from the card above it when it opens.
-private struct Grown<Content: View>: View {
-    let generation: Int
-    @ViewBuilder let content: () -> Content
-
-    var body: some View {
-        Inner(content: content).id(generation)
+        return extraHeight(for: line)
     }
 
-    private struct Inner: View {
-        let content: () -> Content
-        @State private var shown = false
-
-        var body: some View {
-            content()
-                .scaleEffect(shown ? 1 : 0.9, anchor: .top)
-                .opacity(shown ? 1 : 0)
-                .onAppear {
-                    withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) { shown = true }
-                }
-        }
+    private func extraHeight(for line: Line) -> CGFloat {
+        guard let id = line.zoomedID,
+              let item = line.items.first(where: { $0.id == id && !$0.falling }) else { return 0 }
+        let normal = PeggedView.cardSize(for: item.thumb.size)
+        let grown = (line.zoomSize?.height ?? normal.height * line.zoomScale) + Frame.inset * 2
+        return max(0, line.zoomDrop + grown - normal.height + Self.shadowRoom)
     }
 }

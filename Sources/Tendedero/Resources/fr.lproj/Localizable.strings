@@ -109,3 +109,10 @@
 
 /* Zoom on hover */
 "Zoom on hover" = "Agrandir au survol";
+
+/* Logo hover delay */
+"Logo hover delay" = "Délai au survol du logo";
+"Instant" = "Instantané";
+
+/* Editing a note on the line */
+"Edit" = "Modifier";

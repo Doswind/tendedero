@@ -111,3 +111,10 @@
 
 /* Zoom on hover */
 "Zoom on hover" = "होवर पर बड़ा करें";
+
+/* Logo hover delay */
+"Logo hover delay" = "लोगो पर होवर विलंब";
+"Instant" = "तुरंत";
+
+/* Editing a note on the line */
+"Edit" = "संपादित करें";

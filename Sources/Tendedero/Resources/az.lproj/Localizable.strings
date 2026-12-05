@@ -111,3 +111,10 @@
 
 /* Zoom on hover */
 "Zoom on hover" = "Üzərinə gəldikdə böyüt";
+
+/* Logo hover delay */
+"Logo hover delay" = "Loqo üzərində gözləmə";
+"Instant" = "Dərhal";
+
+/* Editing a note on the line */
+"Edit" = "Redaktə et";

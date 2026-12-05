@@ -111,3 +111,10 @@
 
 /* Zoom on hover */
 "Zoom on hover" = "Увеличить при наведении";
+
+/* Logo hover delay */
+"Logo hover delay" = "Задержка при наведении на логотип";
+"Instant" = "Мгновенно";
+
+/* Editing a note on the line */
+"Edit" = "Изменить";

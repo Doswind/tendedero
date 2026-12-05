@@ -93,6 +93,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     static let peekChoices: [TimeInterval] = [1, 2.5, 5, 10]
 
+    /// How long the pointer rests on the Tendedero icon before the line
+    /// comes down. The icon is a small, deliberate target, so no delay is
+    /// the default; 0.5 and 1 second are there for a steadier hand.
+    static var logoDelay: TimeInterval {
+        get {
+            let saved = UserDefaults.standard.double(forKey: "logoDelay")
+            return Self.logoDelayChoices.contains(saved) ? saved : 0
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "logoDelay") }
+    }
+
+    static let logoDelayChoices: [TimeInterval] = [0, 0.5, 1]
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let host = NSHostingView(rootView: LineView(line: line))
         host.sizingOptions = []
@@ -133,6 +146,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         line.onFall = { [weak self] item in self?.fall(item) }
         line.onHold = { [weak self] id in self?.hold(id) }
+        line.onEdit = { [weak self] id in self?.editNote(id) }
+        // Clicking into another app ends an edit: the words are already
+        // saved, the keyboard goes back.
+        NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification,
+                                               object: panel, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.line.endEditing() }
+        }
         line.onHangBack = { id in Held.hangBack(id) }
         line.onUndoableAction = { [weak self] in self?.keepUndoAtPointer() }
 
@@ -417,12 +437,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// The line comes down on that screen for a moment, then tucks away.
     /// Without a screen, it uses the one under the pointer.
-    private func comeDown(on screen: NSScreen?) {
+    private func comeDown(on screen: NSScreen?, arrivalPeek: Bool = false) {
         panel.placeOnScreen(screen)
         updateCapacity()
         wanted = true
         refresh()
-        if Self.peeksAtNew { reveal(peekFor: Self.peekSeconds) }
+        // An arrival peek reveals after the new item hangs, so only it shows.
+        if Self.peeksAtNew, !arrivalPeek { reveal(peekFor: Self.peekSeconds) }
     }
 
     // MARK: The capture flying to the line
@@ -444,8 +465,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         // Every capture brings the line down before it hangs, on the screen it
         // was taken on. On a full line the oldest photo then falls in view as
-        // the new one flies in.
-        comeDown(on: screen)
+        // the new one flies in. When the line is tucked away, the arrival
+        // peeks on its own at the right end instead of bringing the whole
+        // history down over whatever you are reading.
+        let useArrivalPeek = Self.peeksAtNew && !pinned && !keepOpen && !openedOnPurpose
+            && searchBar?.isShown != true && (!isRevealed || line.isArrivalPeek)
+        comeDown(on: screen, arrivalPeek: useArrivalPeek)
         // A screenshot macOS took already played its shutter, so it hangs
         // without a chime of its own. Copied images and watched folders,
         // which come with no sound, keep it.
@@ -453,6 +478,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Nothing hung after all, so an empty line goes away again.
             itemsChanged()
             return
+        }
+        if useArrivalPeek {
+            line.beginArrivalPeek(id)
+            reveal(peekFor: Self.peekSeconds, arrivalPeek: true)
         }
         // Recordings hang from the same folder, but the option is for screenshots.
         if screenshot, Self.copiesScreenshots, !isRecording(url) { line.copy(id) }
@@ -498,15 +527,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Where a card will hang, in screen coordinates, using the same layout
     /// as the line view.
-    private func cardFrame(for id: UUID) -> CGRect? {
+    private func cardFrame(for id: UUID, applyingZoom: Bool = true) -> CGRect? {
         guard let index = line.items.firstIndex(where: { $0.id == id }) else { return nil }
         let width = panel.frame.width
-        let x = Layout.x(index: index, count: line.items.count, width: width,
-                         visible: line.visibleCount, scroll: line.scroll, pinned: line.pinnedLead)
+        let x = line.isArrivalPeek && id == line.arrivalPeekID
+            ? Layout.arrivalX(width: width, visible: line.visibleCount)
+            : Layout.x(index: index, count: line.items.count, width: width,
+                       visible: line.visibleCount, scroll: line.scroll, pinned: line.pinnedLead)
         let viewTop = Layout.ropeY(x: x, width: width) - Layout.pinAbove
-        let cardTop = viewTop + PeggedView.cardOffsetBelowTop
-        let size = PeggedView.cardSize(for: line.items[index].thumb.size)
-        return CGRect(x: panel.frame.minX + x - size.width / 2,
+        let zoomed = applyingZoom && line.zoomedID == id
+        let cardTop = viewTop + PeggedView.cardOffsetBelowTop + (zoomed ? line.zoomDrop : 0)
+        let baseSize = PeggedView.cardSize(for: line.items[index].thumb.size)
+        let size: CGSize
+        if zoomed, let zoomSize = line.zoomSize {
+            size = CGSize(width: zoomSize.width + Frame.inset * 2, height: zoomSize.height + Frame.inset * 2)
+        } else if zoomed {
+            size = CGSize(width: baseSize.width * line.zoomScale, height: baseSize.height * line.zoomScale)
+        } else {
+            size = baseSize
+        }
+        // As in the line view, an enlarged card near an edge slides in.
+        let displayX = zoomed ? min(max(x, size.width / 2 + 8), width - size.width / 2 - 8) : x
+        return CGRect(x: panel.frame.minX + displayX - size.width / 2,
                       y: panel.frame.maxY - cardTop - size.height,
                       width: size.width, height: size.height)
     }
@@ -559,14 +601,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let fresh = LinePanel(content: content ?? NSView())
         fresh.onScroll = old.onScroll
         fresh.setFrame(old.frame, display: false)
+        fresh.setExtraHeight(old.extraHeight)
         fresh.ignoresMouseEvents = old.ignoresMouseEvents
         fresh.alphaValue = old.alphaValue
         panel = fresh
         fresh.orderFrontRegardless()
     }
 
-    private func reveal(pinned: Bool = false, peekFor seconds: TimeInterval = 0) {
+    private func reveal(pinned: Bool = false, peekFor seconds: TimeInterval = 0, arrivalPeek: Bool = false) {
         guard isPresent else { return }
+        // Opening the line on purpose brings the whole history down; only
+        // an arrival peek keeps the older photos hidden.
+        if !arrivalPeek { line.endArrivalPeek() }
         if pinned { self.pinned = true }
         if seconds > 0 { peekUntil = Date().addingTimeInterval(seconds) }
         awaySince = nil
@@ -596,7 +642,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !on {
             // Tucked away by any means, a search under way ends with it.
             if searchBar?.isShown == true { endSearch(tuckAway: false) }
-            zoom.hide()
+            line.endEditing()
+            syncEditingKeyboard()
+            clearZoom()
+            line.endArrivalPeek()
             undoAnchor = nil
             holdPutBackKey(false)
             line.clearSelection()
@@ -622,6 +671,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Brings the line down and opens the search field under it.
     private func startSearch() {
         if !isRevealed { toggle() }
+        line.endArrivalPeek()
         keepOpen = true
         pinned = true
         searchBar.show(below: panel.frame)
@@ -654,6 +704,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             updateCapacity()
             refresh()
             reveal(pinned: true)
+        }
+    }
+
+    /// The shortcut during an arrival peek opens the whole line instead of
+    /// tucking the lone new card away.
+    private func shortcutToggle() {
+        if line.isArrivalPeek {
+            keepOpen = true
+            openedOnPurpose = true
+            expandArrivalPeek(on: panel.screen, pinned: true)
+        } else {
+            toggle()
+        }
+    }
+
+    /// An arrival peek becomes the full line, on that screen.
+    private func expandArrivalPeek(on screen: NSScreen?, pinned: Bool = false) {
+        if let screen, panel.screen != screen {
+            panel.placeOnScreen(screen)
+            updateCapacity()
+        }
+        refresh()
+        peekUntil = .distantPast
+        reveal(pinned: pinned)
+    }
+
+    /// Resting on the icon or in the middle of the menu bar during an
+    /// arrival peek brings the rest of the line down with it.
+    private func expandArrivalPeekIfHovered(mouse: NSPoint, now: Date, screen: NSScreen?, inRevealBand: Bool) {
+        guard line.liveCount > 0, let screen, !menuBarSuppressed, !FullScreen.blocksLine(on: screen) else {
+            hotZoneSince = nil
+            logoHoverSince = nil
+            return
+        }
+        let inLogo = logoFrame().map {
+            NSMouseInRect(mouse, $0.insetBy(dx: -3, dy: -3), false)
+        } ?? false
+        if inLogo, Self.opensFromLogo {
+            hotZoneSince = nil
+            let since = logoHoverSince ?? now
+            logoHoverSince = since
+            if now.timeIntervalSince(since) >= Self.logoDelay {
+                logoHoverSince = nil
+                expandArrivalPeek(on: screen)
+            }
+        } else if inRevealBand, Self.opensFromMenuBar {
+            logoHoverSince = nil
+            let since = hotZoneSince ?? now
+            hotZoneSince = since
+            if now.timeIntervalSince(since) >= Self.revealDelay {
+                hotZoneSince = nil
+                expandArrivalPeek(on: screen)
+            }
+        } else {
+            hotZoneSince = nil
+            logoHoverSince = nil
         }
     }
 
@@ -784,7 +890,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     hotZoneSince = nil
                     let since = logoHoverSince ?? now
                     logoHoverSince = since
-                    if now.timeIntervalSince(since) >= Self.revealDelay {
+                    if now.timeIntervalSince(since) >= Self.logoDelay {
                         logoHoverSince = nil
                         revealOn(screen)
                     }
@@ -807,29 +913,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
+        if line.isArrivalPeek {
+            // The lone arrival was taken down: nothing left to peek at.
+            if line.displayItems.isEmpty {
+                setRevealed(false)
+                return
+            }
+            expandArrivalPeekIfHovered(mouse: mouse, now: now, screen: screenUnderPointer, inRevealBand: inRevealBand)
+        }
+
         updateMousePassThrough(mouse)
         updateZoom(mouse)
+        syncEditingKeyboard()
+        panel.textScrollRect = line.zoomedID.flatMap { id in
+            line.items.first { $0.id == id }.flatMap { isText($0.url) ? line.hitRects[id] : nil }
+        }
 
         // The line's zone runs from its lowest point up to the top of the
         // screen, menu bar included, so moving up never hides it.
         var zone = panel.frame
         if let screen = panel.screen { zone.size.height = screen.frame.maxY - zone.minY }
         let inside = NSMouseInRect(mouse, zone, false)
+        // A lone arrival only holds the line down while the pointer is on
+        // it or up in the menu bar; elsewhere it tucks away after its peek.
+        let keepsDown = line.isArrivalPeek
+            ? (photo(under: mouse) == line.arrivalPeekID || inMenuBar)
+            : inside
         // While searching, the keys belong to the search field: Space and
         // Delete type, and ⌘Z undoes typing.
         let searching = searchBar?.isShown == true
+        // While a note is being edited, the keys type: Space, Delete and
+        // ⌘Z belong to the words, not to the line.
+        let editing = line.editingID != nil
         let atUndoAnchor = isAtUndoAnchor(mouse)
         if inside && pinned && !searching { pinned = false }
-        holdPutBackKey((inside || atUndoAnchor) && !searching && !GrabView.isShowingMenu && !Share.shared.isOpen)
-        holdPhotoKeys(over: inside && !searching ? photo(under: mouse) : nil)
-        holdSelectionKeys(inside && !searching && !GrabView.isShowingMenu && !Share.shared.isOpen)
+        holdPutBackKey((inside || atUndoAnchor) && !searching && !editing && !GrabView.isShowingMenu && !Share.shared.isOpen)
+        holdPhotoKeys(over: inside && !searching && !editing ? photo(under: mouse) : nil)
+        holdSelectionKeys(inside && !searching && !editing && !GrabView.isShowingMenu && !Share.shared.isOpen)
         // Gaps left by discarded photos close once the pointer moves away.
         if !inside { line.closeGaps() }
 
         // A search keeps the line down until Escape or a click elsewhere.
-        let busy = pinned || searching || atUndoAnchor || GrabView.isDragging || GrabView.isShowingMenu || Share.shared.isOpen
+        let busy = pinned || searching || editing || atUndoAnchor || GrabView.isDragging || GrabView.isShowingMenu || Share.shared.isOpen
             || line.pressedID != nil || now < peekUntil
-        if inside || busy {
+        if keepsDown || busy {
             awaySince = nil
         } else {
             let since = awaySince ?? now
@@ -841,24 +968,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// The card under the pointer opens larger below the line. Not while
-    /// dragging, in a card's menu, or while one of our windows is in front,
-    /// like Quick Look.
+    /// The card under the pointer enlarges in place, still hanging from
+    /// its clip. Not while dragging, in a card's menu, or while one of our
+    /// windows is in front, like Quick Look.
     private func updateZoom(_ mouse: NSPoint) {
-        guard Zoom.isEnabled, !GrabView.isDragging, !GrabView.isShowingMenu, NSApp.keyWindow == nil,
+        // While a note is being edited the panel itself is the key window,
+        // and the enlarged card stays up wherever the pointer goes.
+        guard Zoom.isEnabled, !GrabView.isDragging, !GrabView.isShowingMenu,
+              NSApp.keyWindow == nil || line.editingID != nil,
               let screen = panel.screen else {
-            zoom.hide()
+            clearZoom()
+            return
+        }
+        if let editingID = line.editingID {
+            let item = line.items.first { $0.id == editingID && !$0.falling && !$0.flying }
+            panel.setExtraHeight(zoom.update(item, on: screen, line: line))
             return
         }
         let local = panel.convertPoint(fromScreen: mouse)
         let flipped = CGPoint(x: local.x, y: panel.frame.height - local.y)
-        let hit = line.hitRects.first { $0.value.contains(flipped) }
-        let item = hit.flatMap { hit in line.items.first { $0.id == hit.key && !$0.falling && !$0.flying } }
-        let card = hit.map {
-            CGRect(x: panel.frame.minX + $0.value.minX, y: panel.frame.maxY - $0.value.maxY,
-                   width: $0.value.width, height: $0.value.height)
+        let item = hitID(at: flipped).flatMap { id in
+            line.items.first { $0.id == id && !$0.falling && !$0.flying }
         }
-        zoom.update(item, card: card, on: screen)
+        panel.setExtraHeight(zoom.update(item, on: screen, line: line))
+    }
+
+    private func clearZoom() {
+        line.endEditing()
+        zoom.hide(line: line)
+        panel.setExtraHeight(0)
+    }
+
+    /// The card at a point in the panel. An enlarged card wins, then the
+    /// smallest card containing the point. The enlarged card hangs below
+    /// the line, so its old place on the line and the column it dropped
+    /// through still count as resting on it; a neighbour's place does not.
+    private func hitID(at point: CGPoint) -> UUID? {
+        if let zoomedID = line.zoomedID, let rect = line.hitRects[zoomedID] {
+            if rect.insetBy(dx: -4, dy: -4).contains(point) { return zoomedID }
+            if let home = cardFrame(for: zoomedID, applyingZoom: false) {
+                let normal = CGRect(x: home.minX - panel.frame.minX,
+                                    y: panel.frame.maxY - home.maxY,
+                                    width: home.width, height: home.height)
+                let column = CGRect(x: normal.minX, y: normal.minY, width: normal.width,
+                                    height: max(normal.height, rect.maxY - normal.minY))
+                if normal.insetBy(dx: -4, dy: -4).contains(point) || column.contains(point) {
+                    return zoomedID
+                }
+            }
+        }
+        return line.hitRects.filter { $0.value.contains(point) }
+            .min { $0.value.width * $0.value.height < $1.value.width * $1.value.height }?.key
     }
 
     /// The panel spans the whole width of the screen, so it only accepts the
@@ -871,7 +1031,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var overPhoto = line.hitRects.values.contains { $0.insetBy(dx: -4, dy: -4).contains(flipped) }
         // A line longer than the screen also takes the band the photos hang
         // in, gaps included, so a swipe anywhere along it moves it.
-        if !overPhoto, line.items.count > line.visibleCount, Line.keepOnLine != nil {
+        if !overPhoto, line.zoomedID == nil, line.items.count > line.visibleCount, Line.keepOnLine != nil {
             let band = line.hitRects.values.reduce(CGRect.null) { $0.union($1) }
             overPhoto = !band.isNull && flipped.y >= band.minY - 4 && flipped.y <= band.maxY + 4
         }
@@ -881,6 +1041,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // MARK: Holding
+
+    /// Edit a note where it hangs: enlarged below the line, with the
+    /// keyboard borrowed until Escape or a click elsewhere. The words
+    /// save as they are typed, so nothing is lost by leaving.
+    private func editNote(_ id: UUID) {
+        guard let item = line.items.first(where: { $0.id == id && !$0.falling && !$0.flying }),
+              isText(item.url), let screen = panel.screen else { return }
+        if line.zoomedID != id {
+            panel.setExtraHeight(zoom.showNow(item, on: screen, line: line))
+        }
+        line.beginEditing(id)
+        syncEditingKeyboard()
+    }
+
+    /// The panel holds the keyboard exactly while a note is being edited.
+    private func syncEditingKeyboard() {
+        if line.editingID != nil {
+            if !panel.takesKeyboard {
+                panel.takesKeyboard = true
+                panel.makeKeyAndOrderFront(nil)
+            }
+        } else if panel.takesKeyboard {
+            panel.takesKeyboard = false
+            panel.resignKey()
+        }
+    }
 
     /// Takes a photo off the line to hold in front of you. The line goes
     /// up, so it is out of the way of the photo you are looking at.
@@ -971,7 +1157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func photo(under mouse: NSPoint) -> UUID? {
         let local = panel.convertPoint(fromScreen: mouse)
         let flipped = CGPoint(x: local.x, y: panel.frame.height - local.y)
-        return line.hitRects.first { $0.value.contains(flipped) }?.key
+        return hitID(at: flipped)
     }
 
     /// Space opens Quick Look, and closes it again if it is already open.
@@ -1052,6 +1238,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// From the menu the line is usually up, so it comes down for a moment
     /// to show the photos going back.
     private func putBack() {
+        line.endArrivalPeek()
         if !isRevealed {
             panel.placeOnScreen()
             updateCapacity()
@@ -1067,7 +1254,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func registerShortcut() {
         hotKey = nil
         guard let shortcut = Shortcut.current else { return }
-        hotKey = HotKey(shortcut) { [weak self] in self?.toggle() }
+        hotKey = HotKey(shortcut) { [weak self] in self?.shortcutToggle() }
     }
 
     private func registerSearchShortcut() {
@@ -1283,6 +1470,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         logoHover.state = Self.opensFromLogo ? .on : .off
         options.addItem(logoHover)
+        // How long the pointer rests on the icon first. Only on while the
+        // icon hover itself is on.
+        let logoDelayItem = NSMenuItem(title: L("Logo hover delay"), action: nil, keyEquivalent: "")
+        let logoDelays = NSMenu()
+        for delay in Self.logoDelayChoices {
+            let title = delay == 0 ? L("Instant") : String(format: L("%g seconds"), delay)
+            let item = ClosureMenuItem(title) {
+                AppDelegate.logoDelay = delay
+            }
+            item.state = Self.logoDelay == delay ? .on : .off
+            logoDelays.addItem(item)
+        }
+        logoDelayItem.submenu = logoDelays
+        logoDelayItem.isEnabled = Self.opensFromLogo
+        options.addItem(logoDelayItem)
         let peek = ClosureMenuItem(L("When something new hangs")) {
             AppDelegate.peeksAtNew.toggle()
         }
@@ -1336,7 +1538,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let zoomItem = ClosureMenuItem(L("Zoom on hover")) { [weak self] in
             Zoom.isEnabled.toggle()
-            if !Zoom.isEnabled { self?.zoom.hide() }
+            if !Zoom.isEnabled { self?.clearZoom() }
         }
         zoomItem.state = Zoom.isEnabled ? .on : .off
         menu.addItem(zoomItem)

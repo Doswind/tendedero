@@ -24,15 +24,29 @@ final class LinePanel: NSPanel {
     /// Two-finger swipes and the scroll wheel, for moving along a long line.
     var onScroll: ((NSEvent) -> Void)?
 
+    /// Where an enlarged note's words are, in the panel's flipped
+    /// coordinates: over them, the wheel scrolls the words, not the line.
+    var textScrollRect: CGRect?
+
     override func sendEvent(_ event: NSEvent) {
         if event.type == .scrollWheel, let onScroll {
-            onScroll(event)
+            let local = event.locationInWindow
+            let flipped = CGPoint(x: local.x, y: frame.height - local.y)
+            if takesKeyboard || textScrollRect?.contains(flipped) == true {
+                super.sendEvent(event)
+            } else {
+                onScroll(event)
+            }
         } else {
             super.sendEvent(event)
         }
     }
 
-    override var canBecomeKey: Bool { false }
+    /// The keyboard is borrowed only while a note is being edited on the
+    /// line, the way the search field borrows it.
+    var takesKeyboard = false
+
+    override var canBecomeKey: Bool { takesKeyboard }
     override var canBecomeMain: Bool { false }
 
     /// The line hangs on the screen you are using, which is the one with the
@@ -43,10 +57,31 @@ final class LinePanel: NSPanel {
             ?? NSScreen.main ?? NSScreen.screens.first
     }
 
+    /// Extra height below the usual strip, while a card is enlarged in
+    /// place and needs room to grow downwards without moving its clip.
+    var extraHeight: CGFloat = 0
+
+    func setExtraHeight(_ extra: CGFloat) {
+        let clamped = max(0, extra)
+        guard clamped != extraHeight else { return }
+        extraHeight = clamped
+        guard frame.height > 0 else { return }
+        let top = frame.maxY
+        let height = Layout.panelHeight + extraHeight
+        let target = NSRect(x: frame.minX, y: top - height, width: frame.width, height: height)
+        // Grow with the card's own expansion, so the strip never jumps
+        // ahead of the card it is making room for.
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.32
+            animator().setFrame(target, display: true)
+        }
+    }
+
     func placeOnScreen(_ screen: NSScreen? = nil) {
         guard let visible = (screen ?? LinePanel.screenUnderPointer())?.visibleFrame else { return }
-        let target = NSRect(x: visible.minX, y: visible.maxY - Layout.panelHeight,
-                            width: visible.width, height: Layout.panelHeight)
+        let height = Layout.panelHeight + extraHeight
+        let target = NSRect(x: visible.minX, y: visible.maxY - height,
+                            width: visible.width, height: height)
         if frame != target { setFrame(target, display: true) }
     }
 }

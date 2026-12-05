@@ -9,10 +9,26 @@ struct PeggedView: View {
     @State private var swing: Double = 0
     @State private var arrived = false
     @State private var hovering = false
+    /// The card's current size, animated towards its target so the card
+    /// itself grows and shrinks rather than swapping sizes.
+    @State private var animatedPhotoSize: CGSize = .zero
+    /// How far the card has been let down below the line, animated with
+    /// the expansion so it grows under its neighbours, not over them.
+    @State private var animatedDrop: CGFloat = 0
 
     private var copied: Bool { line.copiedIDs.contains(item.id) }
     private var selected: Bool { line.selectedIDs.contains(item.id) }
     private var dragging: Bool { line.draggingID == item.id }
+    private var zoomed: Bool { line.zoomedID == item.id }
+    private var targetDrop: CGFloat { zoomed ? line.zoomDrop : 0 }
+    private var editing: Bool { line.editingID == item.id }
+    /// Where the card's size is heading: its hanging size, or the enlarged
+    /// size Zoom chose for it.
+    private var targetPhotoSize: CGSize {
+        let base = Self.photoSize(for: item.thumb.size)
+        guard zoomed else { return base }
+        return line.zoomSize ?? CGSize(width: base.width * line.zoomScale, height: base.height * line.zoomScale)
+    }
 
     private var cornerSymbol: String {
         switch line.corner(of: item.id) {
@@ -34,13 +50,27 @@ struct PeggedView: View {
                 .animation(.easeOut(duration: 0.25), value: item.held)
         }
         .rotationEffect(.degrees(swing + item.tilt), anchor: .top)
-        .offset(y: arrived ? 0 : -46)
+        .offset(y: (arrived ? 0 : -46) + animatedDrop)
         // The fall itself is drawn over the whole screen by CaptureFlight, so
         // the card here just steps aside at once.
         .opacity(item.falling || item.flying ? 0 : (arrived ? 1 : 0))
         .transaction { t in if item.falling { t.animation = nil } }
         .animation(.easeOut(duration: 0.16), value: item.flying)
-        .onAppear(perform: arrive)
+        .onAppear {
+            animatedPhotoSize = targetPhotoSize
+            animatedDrop = targetDrop
+            arrive()
+        }
+        .onChange(of: targetPhotoSize) { _, newValue in
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                animatedPhotoSize = newValue
+            }
+        }
+        .onChange(of: targetDrop) { _, newValue in
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                animatedDrop = newValue
+            }
+        }
         .onChange(of: item.flying) { was, now in if was && !now { land() } }
         .onChange(of: line.gust) { _, _ in breeze() }
         .onChange(of: copied) { _, isCopied in if isCopied { nudge(3) } }
@@ -64,15 +94,22 @@ struct PeggedView: View {
     /// Distance from the top of the hanging view (the clip) to the card.
     static let cardOffsetBelowTop: CGFloat = 26 - 12
 
-    private var photoSize: CGSize { Self.photoSize(for: item.thumb.size) }
+    private var photoSize: CGSize {
+        animatedPhotoSize == .zero ? Self.photoSize(for: item.thumb.size) : animatedPhotoSize
+    }
 
     /// A photo shows its picture. Copied text is drawn live as a sheet from
     /// Notes, so it follows the light or dark appearance.
     @ViewBuilder private var content: some View {
-        if isText(item.url), let note = Note.cached(item.url) {
+        if isText(item.url), zoomed {
+            // Enlarged, a note shows every word and takes edits in place.
+            NoteEditor(url: item.url, editing: editing,
+                       onSave: { line.saveNoteEdit(item.id, $0) },
+                       onEnd: { line.endEditing() })
+        } else if isText(item.url), let note = Note.cached(item.url) {
             NoteSheet(note: note, width: photoSize.width, height: photoSize.height)
         } else {
-            Image(nsImage: item.thumb)
+            Image(nsImage: zoomed ? (line.zoomThumb ?? item.thumb) : item.thumb)
                 .resizable()
                 .interpolation(.high)
         }
@@ -118,10 +155,11 @@ struct PeggedView: View {
                         .allowsHitTesting(false)
                 }
             }
-            .shadow(color: .black.opacity(hovering ? 0.26 : 0.18), radius: hovering ? 14 : 10, y: hovering ? 8 : 5)
+            .shadow(color: .black.opacity(zoomed || hovering ? 0.26 : 0.18), radius: zoomed ? 18 : (hovering ? 14 : 10), y: zoomed ? 10 : (hovering ? 8 : 5))
             // Holding presses the photo in slowly, so a long press feels like
-            // it is building up to something.
-            .scaleEffect(pressed ? 0.95 : (hovering ? 1.035 : 1), anchor: .top)
+            // it is building up to something. An enlarged card is already
+            // drawn larger above, so it does not scale a second time.
+            .scaleEffect(pressed ? 0.95 : (zoomed ? 1 : (hovering ? 1.035 : 1)), anchor: .top)
             .animation(pressed ? .easeInOut(duration: 0.45) : .spring(response: 0.3, dampingFraction: 0.6), value: pressed)
             .opacity(dragging ? 0.45 : 1)
             .overlay(alignment: .topLeading) {
@@ -135,11 +173,17 @@ struct PeggedView: View {
                     .frame(width: 20, height: 20)
                     .glassFrame(circle: true)
                     .padding(3)
-                    .opacity(hovering && !dragging && !item.held ? 1 : 0)
+                    .opacity(hovering && !dragging && !item.held && !editing ? 1 : 0)
                     .scaleEffect(hovering ? 1 : 0.6)
                     .allowsHitTesting(false)
             }
-            .overlay(GrabArea(item: item, line: line))
+            .overlay {
+                // While its words are being edited, the card takes clicks
+                // and keys itself; the grab area steps aside.
+                if !editing {
+                    GrabArea(item: item, line: line)
+                }
+            }
             .overlay(alignment: .bottom) {
                 if copied {
                     Label(L("Copied"), systemImage: "checkmark")
@@ -155,6 +199,7 @@ struct PeggedView: View {
                 }
             }
             .animation(.easeOut(duration: 0.18), value: hovering)
+            .animation(.spring(response: 0.32, dampingFraction: 0.82), value: zoomed)
             .animation(.easeOut(duration: 0.2), value: copied)
             .onHover { hovering = $0 }
             .background(

@@ -109,3 +109,10 @@
 
 /* Zoom on hover */
 "Zoom on hover" = "포인터를 올리면 확대";
+
+/* Logo hover delay */
+"Logo hover delay" = "로고 호버 지연";
+"Instant" = "즉시";
+
+/* Editing a note on the line */
+"Edit" = "편집";

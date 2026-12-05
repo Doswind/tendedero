@@ -109,3 +109,10 @@
 
 /* Zoom on hover */
 "Zoom on hover" = "ポインタを重ねて拡大";
+
+/* Logo hover delay */
+"Logo hover delay" = "ロゴのホバー遅延";
+"Instant" = "即時";
+
+/* Editing a note on the line */
+"Edit" = "編集";

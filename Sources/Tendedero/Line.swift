@@ -64,6 +64,24 @@ final class Line: ObservableObject {
     /// the newest.
     @Published var scroll: CGFloat = 0
 
+    /// A new arrival showing on its own for a moment: the rope is down,
+    /// but the older photos stay hidden until the line is opened on purpose.
+    @Published var arrivalPeekID: UUID?
+    /// The card enlarged in place while the pointer rests on it.
+    @Published var zoomedID: UUID?
+    /// How much larger that card is drawn, capped by AppDelegate to the screen.
+    @Published var zoomScale: CGFloat = 1
+    /// How far that card drops below the line while enlarged, so it grows
+    /// under its neighbours instead of covering them.
+    @Published var zoomDrop: CGFloat = 0
+    /// The enlarged card's photo area. A note takes the size its words
+    /// need; a photo keeps its shape.
+    @Published var zoomSize: CGSize?
+    /// The note being edited in place, enlarged below the line.
+    @Published var editingID: UUID?
+    /// A sharper copy of the zoomed photo, drawn at the larger size.
+    @Published var zoomThumb: NSImage?
+
     /// Keep on line, from the menu bar: how many photos the line keeps, or
     /// nil for as many as fit across the screen.
     nonisolated static let keepChoices = [25, 50, 100]
@@ -100,6 +118,73 @@ final class Line: ObservableObject {
     }
 
     var shownCount: Int { shown.filter { !$0.falling }.count }
+
+    /// While a new arrival peeks on its own, only it hangs in view; the
+    /// rest of the line is still there, just not drawn.
+    var isArrivalPeek: Bool { arrivalPeekID != nil && !isSearching }
+
+    var displayItems: [Pegged] {
+        if isSearching { return shown }
+        if let arrivalPeekID {
+            return items.filter { $0.id == arrivalPeekID && !$0.falling }
+        }
+        return shown
+    }
+
+    func beginArrivalPeek(_ id: UUID) {
+        arrivalPeekID = id
+        scroll = 0
+    }
+
+    func endArrivalPeek() {
+        arrivalPeekID = nil
+    }
+
+    func setZoomed(_ id: UUID?, scale: CGFloat = 1, drop: CGFloat = 0, size: CGSize? = nil, thumb: NSImage? = nil) {
+        zoomedID = id
+        zoomScale = id == nil ? 1 : scale
+        zoomDrop = id == nil ? 0 : drop
+        zoomSize = id == nil ? nil : size
+        zoomThumb = id == nil ? nil : thumb
+    }
+
+    func beginEditing(_ id: UUID) {
+        guard let item = items.first(where: { $0.id == id && !$0.falling }), isText(item.url) else { return }
+        editingID = id
+    }
+
+    func endEditing() {
+        editingID = nil
+    }
+
+    /// An edit made on the line, saved as it is typed: the note's file
+    /// takes the new words, its card is redrawn, and if the note is what
+    /// the clipboard holds, the clipboard takes the new words too, so a
+    /// paste anywhere gives the edited text.
+    func saveNoteEdit(_ id: UUID, _ edited: NSAttributedString) {
+        guard let item = items.first(where: { $0.id == id }), isText(item.url) else { return }
+        let url = item.url
+        let data: Data
+        if url.pathExtension.lowercased() == "rtf" {
+            guard let rtf = edited.rtf(from: NSRange(location: 0, length: edited.length),
+                                       documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]) else { return }
+            data = rtf
+        } else {
+            data = Data(edited.string.utf8)
+        }
+        do {
+            try data.write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        } catch {
+            return
+        }
+        Note.reload(url)
+        reloadThumbnail(for: url)
+        Held.reload(url)
+        if let onClipboard, onClipboard.urls == [url], onClipboard.change == pasteboard.changeCount {
+            putOnClipboard([url])
+        }
+    }
 
     /// Photos hung by hand. They hang together at the left end of the line,
     /// before the knot, and never fall to make room.
@@ -165,12 +250,17 @@ final class Line: ObservableObject {
 
     /// Hold, from a photo's menu: the app takes it off the line.
     var onHold: ((UUID) -> Void)?
+    /// Edit, from a note's menu or a double click on its enlarged card:
+    /// the app enlarges it and gives it the keyboard.
+    var onEdit: ((UUID) -> Void)?
     /// A click on a held photo's faded trace: it comes back.
     var onHangBack: ((UUID) -> Void)?
 
     func drop(_ id: UUID, quietly: Bool = false) {
         guard let i = items.firstIndex(where: { $0.id == id }), !items[i].falling else { return }
         selectedIDs.remove(id)
+        if editingID == id { endEditing() }
+        if zoomedID == id { setZoomed(nil) }
         onFall?(items[i])
         items[i].falling = true
         hitRects[id] = nil

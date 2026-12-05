@@ -87,6 +87,41 @@ struct Note {
         return note
     }
 
+    /// The note's whole words, without the card's 4000-character cut: what
+    /// the enlarged card shows and edits, so saving never loses the tail.
+    static func fullText(_ url: URL) -> String {
+        if url.pathExtension.lowercased() == "rtf" {
+            guard let data = try? Data(contentsOf: url),
+                  let rich = NSAttributedString(rtf: data, documentAttributes: nil) else { return "" }
+            return rich.string
+        }
+        guard let data = try? Data(contentsOf: url) else { return "" }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// The font the enlarged card reads and edits in.
+    static func editorFont(code: Bool) -> NSFont {
+        code ? .monospacedSystemFont(ofSize: 12.5, weight: .regular)
+             : .systemFont(ofSize: 14)
+    }
+
+    /// How tall the enlarged card needs to be to show every word at this
+    /// width, chrome included. The caller caps it; past the cap the text
+    /// scrolls.
+    @MainActor static func editorHeight(_ url: URL, width: CGFloat) -> CGFloat {
+        let code = cached(url)?.code ?? false
+        let font = editorFont(code: code)
+        let text = fullText(url)
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 2
+        let bounds = (text as NSString).boundingRect(
+            with: NSSize(width: max(40, width - 24), height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin],
+            attributes: [.font: font, .paragraphStyle: style])
+        // The band, the perforation, the date and the padding around them.
+        return ceil(bounds.height) + 52
+    }
+
     private static func read(_ url: URL) -> Note? {
         var text: String
         var monospaced = false
@@ -381,6 +416,179 @@ struct HeldNote: View {
             .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
             .background(dark ? Color(white: 0.118) : Color.white)
         }
+    }
+}
+
+/// A note enlarged below the line: every word, scrollable, and editable
+/// in place. Edits save as they are typed, so the words on the line are
+/// always the words a paste would give.
+struct NoteEditor: View {
+    let url: URL
+    let editing: Bool
+    let onSave: (NSAttributedString) -> Void
+    let onEnd: () -> Void
+
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let dark = scheme == .dark
+        VStack(alignment: .leading, spacing: 0) {
+            LinearGradient(colors: [Color(red: 1, green: 0.886, blue: 0.49), Color(red: 0.973, green: 0.788, blue: 0.235)],
+                           startPoint: .top, endPoint: .bottom)
+                .frame(height: 9)
+            GeometryReader { geo in
+                Path { p in
+                    p.move(to: CGPoint(x: 0, y: 0.65))
+                    p.addLine(to: CGPoint(x: geo.size.width, y: 0.65))
+                }
+                .stroke(dark ? Color(white: 0.42) : Color(red: 0.78, green: 0.76, blue: 0.71),
+                        style: StrokeStyle(lineWidth: 1.3, lineCap: .round, dash: [0, 3.4]))
+            }
+            .frame(height: 1.3)
+            .padding(.horizontal, 6)
+            .padding(.top, 2.5)
+            NoteTextEditor(url: url, editing: editing, dark: dark, onSave: onSave, onEnd: onEnd)
+                .padding(.top, 4)
+                .padding(.horizontal, 6)
+            Text(Note.cached(url)?.dateText ?? "")
+                .font(.system(size: 9))
+                .foregroundStyle(Color(red: 0.557, green: 0.557, blue: 0.576))
+                .lineLimit(1)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+        }
+        .background(dark ? Color(white: 0.118) : Color.white)
+    }
+}
+
+private final class EscTextView: NSTextView {
+    var onEscape: () -> Void = {}
+    override func cancelOperation(_ sender: Any?) { onEscape() }
+}
+
+private struct NoteTextEditor: NSViewRepresentable {
+    let url: URL
+    let editing: Bool
+    let dark: Bool
+    let onSave: (NSAttributedString) -> Void
+    let onEnd: () -> Void
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var loadedURL: URL?
+        var loadedText = ""
+        var focused = false
+        var onSave: (NSAttributedString) -> Void = { _ in }
+        var onEnd: () -> Void = {}
+        private var saveWork: DispatchWorkItem?
+
+        func textDidChange(_ notification: Notification) {
+            guard let text = notification.object as? NSTextView else { return }
+            // Saved as it is typed, a breath behind the keys, so moving
+            // away mid-edit never loses a word.
+            saveWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in self?.save(text) }
+            saveWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+        }
+
+        func textDidEndEditing(_ notification: Notification) {
+            guard let text = notification.object as? NSTextView else { return }
+            saveNow(text)
+            focused = false
+            onEnd()
+        }
+
+        func saveNow(_ text: NSTextView) {
+            saveWork?.cancel()
+            save(text)
+        }
+
+        private func save(_ text: NSTextView) {
+            guard let storage = text.textStorage else { return }
+            loadedText = storage.string
+            onSave(NSAttributedString(attributedString: storage))
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
+        let text = EscTextView()
+        text.delegate = context.coordinator
+        text.drawsBackground = false
+        text.isSelectable = true
+        text.allowsUndo = true
+        text.textContainerInset = NSSize(width: 6, height: 4)
+        text.textContainer?.lineFragmentPadding = 0
+        text.onEscape = { [weak text, coordinator = context.coordinator] in
+            guard let text else { return }
+            coordinator.saveNow(text)
+            coordinator.focused = false
+            coordinator.onEnd()
+        }
+        scroll.documentView = text
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let text = scroll.documentView as? EscTextView else { return }
+        let coordinator = context.coordinator
+        coordinator.onSave = onSave
+        coordinator.onEnd = onEnd
+        let rtf = url.pathExtension.lowercased() == "rtf"
+        let code = Note.cached(url)?.code ?? false
+        if code {
+            scroll.hasHorizontalScroller = true
+            text.isHorizontallyResizable = true
+            text.textContainer?.widthTracksTextView = false
+            text.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude,
+                                                       height: CGFloat.greatestFiniteMagnitude)
+        }
+        let fileText = Note.fullText(url)
+        if coordinator.loadedURL != url || (!editing && text.string == coordinator.loadedText && fileText != coordinator.loadedText) {
+            coordinator.loadedURL = url
+            coordinator.loadedText = fileText
+            text.textStorage?.setAttributedString(styled(fileText, rtf: rtf, code: code))
+        }
+        text.isRichText = rtf
+        text.isEditable = editing
+        if editing {
+            if !coordinator.focused, let window = text.window {
+                coordinator.focused = true
+                DispatchQueue.main.async {
+                    window.makeFirstResponder(text)
+                    text.setSelectedRange(NSRange(location: text.string.utf16.count, length: 0))
+                }
+            }
+        } else if text.window?.firstResponder === text {
+            text.window?.makeFirstResponder(nil)
+        }
+    }
+
+    private func styled(_ plain: String, rtf: Bool, code: Bool) -> NSAttributedString {
+        if rtf, let data = try? Data(contentsOf: url),
+           let rich = NSAttributedString(rtf: data, documentAttributes: nil) {
+            return rich
+        }
+        let ink = dark ? NSColor(white: 0.96, alpha: 1) : NSColor(white: 0.11, alpha: 1)
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 2
+        let result = NSMutableAttributedString(string: plain, attributes: [
+            .font: Note.editorFont(code: code), .foregroundColor: ink, .paragraphStyle: style])
+        // A short first line is the note's title, as on the card.
+        if !code, let cut = plain.firstIndex(of: "\n") {
+            let first = plain[..<cut]
+            if !first.isEmpty, first.count <= 60 {
+                result.addAttribute(.font, value: NSFont.systemFont(ofSize: 15.5, weight: .bold),
+                                    range: NSRange(location: 0, length: first.utf16.count))
+            }
+        }
+        return result
     }
 }
 

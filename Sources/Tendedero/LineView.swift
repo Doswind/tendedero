@@ -71,6 +71,12 @@ enum Layout {
         let step = gaps > 0 ? min(spacing, max(0, width - 200) / gaps) : spacing
         return width / 2 - gaps * step / 2 + CGFloat(index) * step
     }
+
+    /// Where a lone new arrival hangs: the newest place, at the right end
+    /// of the line, so it reads as just hung without bringing the rest down.
+    static func arrivalX(width: CGFloat, visible: Int) -> CGFloat {
+        width / 2 + CGFloat(max(0, visible - 1)) * spacing / 2
+    }
 }
 
 struct LineView: View {
@@ -78,9 +84,9 @@ struct LineView: View {
 
     /// While searching, only what matches hangs, from the left as on any
     /// line: no knot, no pinned end, no scroll.
-    private var shown: [Pegged] { line.shown }
-    private var pinned: Int { line.isSearching ? 0 : line.pinnedLead }
-    private var scroll: CGFloat { line.isSearching ? 0 : line.scroll }
+    private var shown: [Pegged] { line.displayItems }
+    private var pinned: Int { line.isSearching || line.isArrivalPeek ? 0 : line.pinnedLead }
+    private var scroll: CGFloat { line.isSearching || line.isArrivalPeek ? 0 : line.scroll }
 
     var body: some View {
         GeometryReader { geo in
@@ -94,15 +100,17 @@ struct LineView: View {
                         .transition(.opacity)
                 }
 
-                if !line.isSearching, let x = knotX(width: width) {
+                if !line.isSearching, !line.isArrivalPeek, let x = knotX(width: width) {
                     Knot()
                         .position(x: x, y: Layout.ropeY(x: x, width: width) + 0.5)
                         .transition(.opacity)
                 }
 
                 ForEach(Array(shown.enumerated()), id: \.element.id) { index, item in
-                    let x = Layout.x(index: index, count: shown.count, width: width,
-                                     visible: line.visibleCount, scroll: scroll, pinned: pinned)
+                    let x = line.isArrivalPeek
+                        ? Layout.arrivalX(width: width, visible: line.visibleCount)
+                        : Layout.x(index: index, count: shown.count, width: width,
+                                   visible: line.visibleCount, scroll: scroll, pinned: pinned)
                     // On a line that scrolls, a photo reaching the edge of the
                     // screen, or the knot it slips behind, dims and stops taking
                     // clicks as soon as it starts to.
@@ -117,6 +125,23 @@ struct LineView: View {
                         return min(1, max(0, (cardLeft - gone) / max(1, rest - gone)))
                     } ?? 1
                     let ropeY = Layout.ropeY(x: x, width: width)
+                    // An enlarged card near an edge slides inwards, so none
+                    // of it hangs past the screen.
+                    let zoomCardWidth = (line.zoomSize?.width ?? Layout.cardWidth * line.zoomScale) + Frame.inset * 2
+                    let displayX = line.zoomedID == item.id
+                        ? min(max(x, zoomCardWidth / 2 + 8), width - zoomCardWidth / 2 - 8)
+                        : x
+                    if line.zoomedID == item.id {
+                        // The cord the enlarged card hangs from, let down
+                        // below the line so it grows under its neighbours.
+                        Rectangle()
+                            .fill(Color(white: 0.55))
+                            .frame(width: 1.5, height: line.zoomDrop)
+                            .position(x: displayX, y: ropeY + line.zoomDrop / 2)
+                            .animation(.spring(response: 0.32, dampingFraction: 0.82), value: line.zoomDrop)
+                            .allowsHitTesting(false)
+                            .zIndex(1)
+                    }
                     PeggedView(item: item, line: line)
                         .frame(width: Layout.cardWidth, height: Layout.panelHeight - ropeY, alignment: .top)
                         // Photos scrolled towards an edge fade out before they reach it.
@@ -124,11 +149,11 @@ struct LineView: View {
                                  * (bounds.map { cardRight > $0.upperBound } == true ? 0.35 : 1))
                         .animation(.easeOut(duration: 0.2), value: out)
                         .allowsHitTesting(!out)
-                        .zIndex(index < pinned ? 1 : 0)
+                        .zIndex(line.zoomedID == item.id ? 2 : (index < pinned ? 1 : 0))
                         // Left out of a search, a photo rises out of sight
                         // instead of falling: it is still on the line.
                         .transition(.opacity.combined(with: .offset(y: -40)))
-                        .position(x: x, y: ropeY - Layout.pinAbove + (Layout.panelHeight - ropeY) / 2)
+                        .position(x: displayX, y: ropeY - Layout.pinAbove + (Layout.panelHeight - ropeY) / 2)
                 }
             }
             .animation(.spring(response: 0.55, dampingFraction: 0.78), value: shown.map(\.id))
